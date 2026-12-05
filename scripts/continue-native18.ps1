@@ -5,7 +5,8 @@ param(
     [string]$Output = "work\native-from-phone",
     [string]$TitleId = "",
     [switch]$VerifyOnly,
-    [switch]$SkipSetup
+    [switch]$SkipSetup,
+    [switch]$Resume
 )
 $ErrorActionPreference = "Stop"
 Set-Location (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
@@ -21,6 +22,7 @@ $arguments = @("tools/continue_native18.py", $source, "--upstream", $vendor,
                "--output", $Output)
 if ($TitleId) { $arguments += @("--title-id", $TitleId) }
 if ($VerifyOnly) { $arguments += "--verify-only" }
+if ($Resume) { $arguments += "--resume" }
 & python @arguments
 if ($LASTEXITCODE -ne 0) { throw "NX18 native continuation failed" }
 if ($VerifyOnly) {
