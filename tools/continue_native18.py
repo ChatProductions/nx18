@@ -124,8 +124,8 @@ def validate_export(exefs: Path, selected_title: str | None) -> dict:
 
 
 def continue_native(exefs: Path, upstream: Path, output: Path, *,
-                    selected_title: str | None = None, jobs: int = 2,
-                    verify_only: bool = False) -> dict:
+                    selected_title: str | None = None, jobs: int = 1,
+                    verify_only: bool = False, resume: bool = False) -> dict:
     exefs = exefs.resolve(strict=True)
     upstream = upstream.resolve()
     output = output.resolve()
@@ -141,10 +141,12 @@ def continue_native(exefs: Path, upstream: Path, output: Path, *,
 
     rewrite = output / "rewrite"
     native = output / "native"
-    if any(item.exists() for item in (rewrite, native, output / "pipeline-report.json")):
-        raise ValueError("output contains a previous rewrite; choose a clean --output")
+    if native.exists() or (output / "pipeline-report.json").exists():
+        raise ValueError("output contains a previous native build; choose a clean --output")
+    if rewrite.exists() and not resume:
+        raise ValueError("output contains a previous rewrite; choose a clean --output or --resume")
     manifest = run_rewrite(
-        exefs, upstream, rewrite, title_id=binding["title_id"], jobs=jobs)
+        exefs, upstream, rewrite, title_id=binding["title_id"], jobs=jobs, resume=resume)
     guest = write_guest(rewrite, upstream, native, target_id=binding["title_id"])
     report = {
         "schema_version": 1,
@@ -181,14 +183,16 @@ def main(argv=None) -> int:
                    help="nxnative checkout patched for iOS17 with scripts/setup-windows.ps1")
     p.add_argument("--output", type=Path, default=Path("work/native-from-phone"))
     p.add_argument("--title-id", help="Required for older ExeFS folders without nx18-export.json")
-    p.add_argument("--jobs", type=int, default=2)
+    p.add_argument("--jobs", type=int, default=1)
+    p.add_argument("--resume", action="store_true",
+                   help="Reuse verified checkpoints from an interrupted rewrite")
     p.add_argument("--verify-only", action="store_true",
                    help="Validate source/checksums, do not rewrite or emit native images")
     args = p.parse_args(argv)
     try:
         result = continue_native(args.exefs, args.upstream, args.output,
                                  selected_title=args.title_id,
-                                 jobs=args.jobs, verify_only=args.verify_only)
+                                 jobs=args.jobs, verify_only=args.verify_only, resume=args.resume)
     except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
         print("nx18 native continuation stopped: " + str(exc), file=sys.stderr)
         return 1
