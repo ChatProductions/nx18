@@ -20,6 +20,7 @@ from pathlib import Path
 
 from nso_probe import inspect_exefs
 from game_targets import target_from_id
+from rewrite_checkpoint import fingerprint, run_module
 
 MODULE_NAME = re.compile(r"(?:main|rtld|sdk|subsdk[0-9]+)\Z")
 TITLE_ID = re.compile(r"[0-9a-fA-F]{16}\Z")
@@ -58,7 +59,8 @@ def git_revision(root: Path) -> str | None:
 
 
 def run_rewrite(exefs: Path, upstream: Path, output: Path, *,
-                title_id: str, jobs: int = 2,
+                title_id: str, jobs: int = 1,
+                resume: bool = False,
                 python: str = sys.executable,
                 runner=None) -> dict:
     if not TITLE_ID.fullmatch(title_id):
@@ -89,12 +91,25 @@ def run_rewrite(exefs: Path, upstream: Path, output: Path, *,
     # calling signal.pthread_sigmask(), which is also Unix-only.
     effective_jobs = 1 if os.name == "nt" else jobs
     env["DM_REWRITE_J"] = str(effective_jobs)
+    # One worker by default reduces aggregate memory pressure, especially on
+    # a 4 GiB host. External profile directories are not covered by the
+    # checkpoint fingerprint; force a fresh rewrite if any are supplied.
+    if resume and env.get("DM_GAMES_DIR"):
+        print("[nx18] external game profiles: checkpoint reuse disabled", flush=True)
+        resume = False
+    revision = git_revision(upstream)
+    toolchain = fingerprint(upstream.resolve(), env, python, revision)
+    # Invalidate an earlier complete manifest before any new attempt.
+    # A failed run must not leave a stale manifest usable by build_guest18.
+    mf = output / "rewrite-manifest.json"
+    mf.unlink(missing_ok=True)
     # Explicitly do not read/copy prod.keys or original game files into this repository.
     manifest = {
         "schema_version": 1,
         "stage": "switch-arm64-static-rewrite-only",
         "source_exefs": str(exefs.resolve()),
-        "source_revision": git_revision(upstream),
+        "source_revision": revision,
+        "toolchain_fingerprint": toolchain,
         "title_id": title_id.upper(),
         "target_name": target_from_id(title_id).name,
         "target_priority": target_from_id(title_id).priority,
@@ -106,35 +121,33 @@ def run_rewrite(exefs: Path, upstream: Path, output: Path, *,
         "host_or_ipa_built": False,
         "gameplay_verified": False,
     }
-    for module in report["modules"]:
+    # Do the smaller modules first; a failure in a very large main no longer
+    # discards the work that could have been completed independently.
+    module_order = {m["filename"]: i for i, m in enumerate(report["modules"])}
+    for module in sorted(report["modules"], key=lambda m: m["filename"] == "main"):
         name = module["filename"]
         inp = (exefs / name).resolve(strict=True)
-        # Shared output layout matches nxnative's build_ipa.sh: PATCHED/main.fixups.tsv.
-        mod_out = output
-        argv = [python, str(rewrite), str(inp), str(mod_out), name]
-        print(f"[nx18] rewriting {name} ({module['file_bytes']} bytes)…", flush=True)
-        try:
+        input_sha = sha256_file(inp)
+        identity = {"toolchain": toolchain, "input_sha256": input_sha,
+                    "title_id": title_id.upper(), "module": name}
+        print(f"[nx18] processing {name} ({module['file_bytes']} bytes)…", flush=True)
+        def invoke(stage):
+            argv = [python, str(rewrite), str(inp), str(stage), name]
             runner(argv, cwd=str(upstream / "dm"), env=env, check=True)
+        try:
+            products, reused = run_module(output, name, identity, EXPECTED_FILES,
+                                          invoke, resume=resume)
         except (OSError, subprocess.CalledProcessError) as error:
             raise RuntimeError(f"nxnative rewriter failed on {name}: {error}") from error
+        print(f"[nx18] {name}: " + ("verified checkpoint reused" if reused else "rewrite committed"), flush=True)
 
-        products = {}
-        for suffix in EXPECTED_FILES:
-            p = mod_out / f"{name}.{suffix}"
-            if not p.is_file() or (suffix != "gates.tsv" and p.stat().st_size == 0):
-                raise RuntimeError(f"rewriter did not produce expected {p.name}")
-            products[suffix] = {
-                "relative_path": str(p.relative_to(output)),
-                "bytes": p.stat().st_size,
-                "sha256": sha256_file(p),
-            }
         manifest["modules"].append({
             "name": name,
-            "nso_input_sha256": sha256_file(inp),
+            "nso_input_sha256": input_sha,
             "nso_build_id": module["module_id_hex"],
             "rewriter_outputs": products,
         })
-    mf = output / "rewrite-manifest.json"
+    manifest["modules"].sort(key=lambda m: module_order[m["name"]])
     mf.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     print(f"[nx18] {len(manifest['modules'])} modules rewritten; manifest: {mf}", flush=True)
     print("[nx18] Native runtime / signing / shaders / actual game gameplay NOT tested.", flush=True)
@@ -149,11 +162,13 @@ def main(argv=None) -> int:
     parser.add_argument("--output", type=Path, default=Path("work") / "rewrite")
     parser.add_argument("--title-id", default="0100B51020B68000",
                         help="Switch base title ID (default: Terminator 2D)")
-    parser.add_argument("--jobs", type=int, default=2)
+    parser.add_argument("--jobs", type=int, default=1)
+    parser.add_argument("--resume", action="store_true",
+                        help="Reuse only verified module checkpoints from this toolchain and input")
     args = parser.parse_args(argv)
     try:
         run_rewrite(args.exefs.resolve(), args.upstream, args.output,
-                    title_id=args.title_id, jobs=args.jobs)
+                    title_id=args.title_id, jobs=args.jobs, resume=args.resume)
     except (OSError, ValueError, RuntimeError) as error:
         print(f"[nx18] ERROR: {error}", file=sys.stderr)
         return 1
