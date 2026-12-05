@@ -103,7 +103,7 @@ class HandoffTests(unittest.TestCase):
     def test_invokes_real_pipeline_wrappers_as_one_stage(self):
         observed = []
 
-        def rewrite(exefs, upstream, output, *, title_id, jobs):
+        def rewrite(exefs, upstream, output, *, title_id, jobs, resume=False):
             observed.append(("rewrite", str(exefs), title_id, jobs))
             output.mkdir(parents=True, exist_ok=True)
             (output / "rewrite-manifest.json").write_text("{}")
@@ -154,6 +154,14 @@ class HandoffTests(unittest.TestCase):
     def test_cli_verify_only(self):
         self.assertEqual(main([str(self.exefs), "--verify-only"]), 0)
         self.assertFalse(self.work.exists())
+
+    def test_resume_passed_to_rewriter_after_interruption(self):
+        (self.work / "rewrite").mkdir(parents=True)
+        with patch("continue_native18.run_rewrite", side_effect=RuntimeError("stop")) as run:
+            with self.assertRaisesRegex(RuntimeError, "stop"):
+                continue_native(self.exefs, self.upstream, self.work, resume=True)
+            self.assertTrue(run.call_args.kwargs["resume"])
+            self.assertEqual(run.call_args.kwargs["jobs"], 1)
 
     def test_rejects_rewriting_existing_output(self):
         (self.work / "rewrite").mkdir(parents=True)
